@@ -137,3 +137,24 @@ ros2_autonomous_pusher/
 `ament_python` is a ROS build type supplied by the ROS installation. Some rosdep database snapshots do not expose it as an OS dependency key, so `build.sh` skips only that key during rosdep resolution; colcon still builds the Python packages normally.
 
 The simulation launch passes `robot_description` explicitly as a string (`ParameterValue(..., value_type=str)`). Xacro diagnostics are logged as warnings rather than causing launch to abort solely because stderr contains a warning. A genuine Xacro/XML error will still result in an invalid robot description and must be fixed.
+
+
+## Otonom keşif ve haritayı kaydetme
+
+Haritayı klavyeyle sürmeden oluşturmak için:
+
+```bash
+./build.sh
+./explore_and_save.sh
+```
+
+Betik Gazebo'yu, SLAM Toolbox'ı ve LiDAR tabanlı otonom keşif sürücüsünü sırayla başlatır.
+Robot engelleri algılayarak ileri gider, önünde engel veya tarama süresi sınırı olduğunda
+daha açık tarafa döner. `/map` yayını geldikten sonra keşif süresi boyunca harita
+güncellenir ve `competition_map.yaml` / `competition_map.pgm` dosyalarına kaydedilir.
+
+**Not:** Bu ilk sürüm Nav2 frontier hedeflemesi değil, LiDAR tabanlı reaktif alan taramasıdır.
+İç duvarların oluşturduğu karmaşık koridorlarda tam kapsama garantisi vermez; keşif süresi
+ve hızlar `coverage_explorer.py` parametrelerinden ayarlanabilir. Harita kaydedilmeden önce
+`/map` yayınının oluşması zorunludur. Ardından yarışma aşamasını kayıtlı haritayla başlatmak
+için `./run_navigation.sh src/pushbot_bringup/maps/competition_map.yaml` kullanın.

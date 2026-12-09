@@ -9,4 +9,5 @@ setup(name=package_name, version='1.0.0', packages=[package_name],
           'color_detector = pushbot_autonomy.color_detector:main',
           'task_manager = pushbot_autonomy.task_manager:main',
           'odom_tf_broadcaster = pushbot_autonomy.odom_tf_broadcaster:main',
+          'coverage_explorer = pushbot_autonomy.coverage_explorer:main',
       ]})
