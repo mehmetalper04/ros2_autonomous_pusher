@@ -7,6 +7,7 @@
   <material name="chassis_grey"><color rgba="0.22 0.28 0.34 1"/></material>
   <material name="wheel_black"><color rgba="0.04 0.04 0.04 1"/></material>
   <material name="pusher_orange"><color rgba="0.95 0.42 0.08 1"/></material>
+  <material name="pusher_silver"><color rgba="0.62 0.67 0.70 1"/></material>
 
   <!-- base_link origin is the chassis centre; spawn z=0.15 m above the floor. -->
   <link name="base_link">
@@ -43,44 +44,48 @@
   <joint name="caster_fixed_joint" type="fixed"><parent link="base_link"/><child link="caster_link"/><origin xyz="-0.14 0 -0.125"/></joint>
   <gazebo reference="caster_link"><mu1>0.05</mu1><mu2>0.05</mu2></gazebo>
 
-  <!-- Passive U-channel pusher arm. The rear plate pushes the cube while the
-       two long side cheeks keep it centred and prevent it sliding sideways.
-       It is fixed to the chassis (no actuators or hardware drivers). -->
+  <!-- Reference-project pusher assembly: a compact transverse push plate
+       with two short side wings. The plate is the intended cube-contact face;
+       the wings only guide/retain the cube laterally. -->
   <link name="pusher_link">
-    <inertial><origin xyz="0 0 0"/><mass value="0.16"/><inertia ixx="0.00035" ixy="0" ixz="0" iyy="0.00035" iyz="0" izz="0.00035"/></inertial>
-    <visual><origin xyz="0 0 0"/><geometry><box size="0.035 0.28 0.13"/></geometry><material name="pusher_orange"/></visual>
-    <collision><origin xyz="0 0 0"/><geometry><box size="0.035 0.28 0.13"/></geometry></collision>
+    <inertial>
+      <origin xyz="0 0 0"/>
+      <mass value="0.25"/>
+      <inertia ixx="0.00130208" ixy="0" ixz="0" iyy="0.00011458" iyz="0" izz="0.00121354"/>
+    </inertial>
+    <visual><geometry><box size="0.025 0.24 0.07"/></geometry><material name="pusher_silver"/></visual>
+    <collision><geometry><box size="0.025 0.24 0.07"/></geometry></collision>
   </link>
-  <joint name="pusher_fixed_joint" type="fixed"><parent link="base_link"/><child link="pusher_link"/><origin xyz="0.232 0 -0.045"/></joint>
+  <joint name="pusher_fixed_joint" type="fixed">
+    <parent link="base_link"/><child link="pusher_link"/>
+    <origin xyz="0.225 0 -0.065"/>
+  </joint>
 
-  <link name="left_arm_link">
-    <inertial><origin xyz="0 0 0"/><mass value="0.10"/><inertia ixx="0.00025" ixy="0" ixz="0" iyy="0.00025" iyz="0" izz="0.00025"/></inertial>
-    <visual><geometry><box size="0.18 0.020 0.10"/></geometry><material name="pusher_orange"/></visual>
-    <collision><geometry><box size="0.18 0.020 0.10"/></geometry></collision>
+  <link name="pusher_wing_left">
+    <inertial>
+      <origin xyz="0 0 0"/><mass value="0.05"/>
+      <inertia ixx="0.00002208" ixy="0" ixz="0" iyy="0.00004083" iyz="0" izz="0.00002208"/>
+    </inertial>
+    <visual><geometry><box size="0.07 0.02 0.07"/></geometry><material name="pusher_silver"/></visual>
+    <collision><geometry><box size="0.07 0.02 0.07"/></geometry></collision>
   </link>
-  <joint name="left_arm_fixed_joint" type="fixed"><parent link="base_link"/><child link="left_arm_link"/><origin xyz="0.335 0.1125 -0.030"/></joint>
+  <joint name="pusher_wing_left_joint" type="fixed">
+    <parent link="pusher_link"/><child link="pusher_wing_left"/>
+    <origin xyz="0.0475 0.12 0"/>
+  </joint>
 
-  <link name="right_arm_link">
-    <inertial><origin xyz="0 0 0"/><mass value="0.10"/><inertia ixx="0.00025" ixy="0" ixz="0" iyy="0.00025" iyz="0" izz="0.00025"/></inertial>
-    <visual><geometry><box size="0.18 0.020 0.10"/></geometry><material name="pusher_orange"/></visual>
-    <collision><geometry><box size="0.18 0.020 0.10"/></geometry></collision>
+  <link name="pusher_wing_right">
+    <inertial>
+      <origin xyz="0 0 0"/><mass value="0.05"/>
+      <inertia ixx="0.00002208" ixy="0" ixz="0" iyy="0.00004083" iyz="0" izz="0.00002208"/>
+    </inertial>
+    <visual><geometry><box size="0.07 0.02 0.07"/></geometry><material name="pusher_silver"/></visual>
+    <collision><geometry><box size="0.07 0.02 0.07"/></geometry></collision>
   </link>
-  <joint name="right_arm_fixed_joint" type="fixed"><parent link="base_link"/><child link="right_arm_link"/><origin xyz="0.335 -0.1125 -0.030"/></joint>
-
-  <!-- Compact, slightly flared tips guide a 18 cm cube into the 20.5 cm channel. -->
-  <link name="left_guide_tip">
-    <inertial><origin xyz="0 0 0"/><mass value="0.035"/><inertia ixx="0.00008" ixy="0" ixz="0" iyy="0.00008" iyz="0" izz="0.00008"/></inertial>
-    <visual><origin xyz="0 0 0"/><geometry><box size="0.08 0.020 0.08"/></geometry><material name="pusher_orange"/></visual>
-    <collision><origin xyz="0 0 0"/><geometry><box size="0.08 0.020 0.08"/></geometry></collision>
-  </link>
-  <joint name="left_guide_tip_joint" type="fixed"><parent link="base_link"/><child link="left_guide_tip"/><origin xyz="0.425 0.130 -0.030" rpy="0 0 0.22"/></joint>
-
-  <link name="right_guide_tip">
-    <inertial><origin xyz="0 0 0"/><mass value="0.035"/><inertia ixx="0.00008" ixy="0" ixz="0" iyy="0.00008" iyz="0" izz="0.00008"/></inertial>
-    <visual><origin xyz="0 0 0"/><geometry><box size="0.08 0.020 0.08"/></geometry><material name="pusher_orange"/></visual>
-    <collision><origin xyz="0 0 0"/><geometry><box size="0.08 0.020 0.08"/></geometry></collision>
-  </link>
-  <joint name="right_guide_tip_joint" type="fixed"><parent link="base_link"/><child link="right_guide_tip"/><origin xyz="0.425 -0.130 -0.030" rpy="0 0 -0.22"/></joint>
+  <joint name="pusher_wing_right_joint" type="fixed">
+    <parent link="pusher_link"/><child link="pusher_wing_right"/>
+    <origin xyz="0.0475 -0.12 0"/>
+  </joint>
 
   <link name="lidar_link"/>
   <joint name="lidar_fixed_joint" type="fixed"><parent link="base_link"/><child link="lidar_link"/><origin xyz="0 0 0.10"/></joint>
@@ -113,11 +118,9 @@
 
   <gazebo reference="left_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2><material>Gazebo/Black</material></gazebo>
   <gazebo reference="right_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2><material>Gazebo/Black</material></gazebo>
-  <gazebo reference="pusher_link"><mu1>1.4</mu1><mu2>1.4</mu2><material>Gazebo/Orange</material></gazebo>
-  <gazebo reference="left_arm_link"><mu1>1.4</mu1><mu2>1.4</mu2><material>Gazebo/Orange</material></gazebo>
-  <gazebo reference="right_arm_link"><mu1>1.4</mu1><mu2>1.4</mu2><material>Gazebo/Orange</material></gazebo>
-  <gazebo reference="left_guide_tip"><mu1>1.4</mu1><mu2>1.4</mu2><material>Gazebo/Orange</material></gazebo>
-  <gazebo reference="right_guide_tip"><mu1>1.4</mu1><mu2>1.4</mu2><material>Gazebo/Orange</material></gazebo>
+  <gazebo reference="pusher_link"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
+  <gazebo reference="pusher_wing_left"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
+  <gazebo reference="pusher_wing_right"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
 
   <gazebo reference="lidar_link">
     <sensor name="planar_lidar" type="gpu_lidar">
