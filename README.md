@@ -54,11 +54,24 @@ Harita yeterli kapsama ulaştığında dördüncü terminalden kaydedin:
 
 Bu komut `src/pushbot_bringup/maps/competition_map.yaml` ve `.pgm` dosyalarını üretir. Ardından SLAM terminalinde `Ctrl+C` ile SLAM düğümünü durdurabilirsiniz. Gazebo açık kalabilir.
 
-Yeni terminalde Nav2'yi başlatın:
+Yeni terminalde Nav2'yi başlatın. Varsayılan olarak SLAM Toolbox ile kaydettiğiniz
+`competition_map.yaml` haritası kullanılır:
 
 ```bash
 ./run_navigation.sh
 ```
+
+Bu harita SLAM başlatılırken robotun başlangıç pozunu yaklaşık `(0, 0)` kabul eden
+map koordinat sistemindedir; AMCL başlangıç pozu buna göre ayarlanmıştır. Paketle gelen
+sentetik referans haritayı ayrıca denemek için:
+
+```bash
+./run_navigation.sh src/pushbot_bringup/maps/reference_map.yaml
+```
+
+`run_navigation.sh`, `reference_map.yaml` seçildiğinde dünya koordinatlarıyla uyumlu
+ayrı AMCL parametre dosyasını otomatik seçer. Kendi haritanızın YAML/PGM dosyalarını
+`save_map.sh` ile ürettikten sonra görev başlatılmalıdır.
 
 Nav2 tamamen aktif olduğunda otonom görev:
 
@@ -95,7 +108,11 @@ Nav2 tamamen aktif olduğunda otonom görev:
 
 ## Otonom görev mantığı
 
-Görev yöneticisi üç rengin her biri için küpün başlangıç koordinatını kullanarak küpün arkasındaki yaklaşma pozuna Nav2 ile gider. Son yaklaşmada HSV tabanlı kamera algılamasıyla küp merkezini düzeltir. Robot, sabit pasif ön iticiyle küpü düşük hızda iter ve algılanan küp merkezini harita koordinatlarında izler.
+Görev yöneticisi üç rengin her biri için küpün başlangıç koordinatını kullanarak küpün arkasındaki yaklaşma pozuna Nav2 ile gider. Görev başında, robotun bilinen yarışma başlangıç pozu `(-2.4, -1.4, 0)` ile TF üzerinden okunan `map → base_link` pozu karşılaştırılır ve dünya-koordinatı / map-koordinatı arasındaki 2B rijit dönüşüm hesaplanır. Böylece yerel SLAM haritası ve dünya koordinatlarında hazırlanmış referans harita aynı görev koduyla kullanılabilir. Robot göreve başlamadan önce yarışmanın başlangıç pozunda olmalıdır.
+
+Son yaklaşmada HSV tabanlı kamera algılamasıyla küp merkezini düzeltir. Robot, sabit pasif ön iticiyle küpü düşük hızda iter ve algılanan küp merkezini harita koordinatlarında izler. Ara itme noktalarında rota toleransı kullanılır; son hedefte ise 0.60 m × 0.60 m hedef bölgesi ve 0.18 m küp boyutu dikkate alınarak küp merkezinin her iki eksende de hedef merkezine 0.20 m'den yakın olması ve bunun üç taze kamera ölçümüyle doğrulanması gerekir. Görev yöneticisi ayrıca tüm görev için 480 saniyelik bir toplam süre sınırı uygular.
+
+Hız komutları ayrı kanallarda tutulur: Nav2 `cmd_vel_smoothed`, görev yöneticisi `cmd_vel_task` yayınlar. `cmd_vel_mux` görev komutlarına öncelik verir ve seçilen komutu Collision Monitor girişine (`cmd_vel_mux`) iletir. Collision Monitor `/cmd_vel` yayınlayan tek düğüm olarak kalır; böylece görev itmesi de güvenlik katmanından geçer. Görev komutu kesilirse mux Nav2 komutlarına geri döner; iki kaynağın aynı topic üzerinde yarışması önlenir.
 
 İç duvarlar ve başlangıç küp konumları nedeniyle önce yeşil küp temizlenir. Mavi ve kırmızı küpler önce x=-1.6 doğrusu üzerinde orta geçide taşınır; ardından ortak koridorda x=1.5 noktasına kadar ilerletilir, sağ bölmede kendi hedef Y koordinatına yönlendirilir ve son olarak x=2.35 hedefine itilir. Böylece yeşil hedefte bırakılan küple çarpışacak şekilde aynı hattın sonuna kadar itilmezler. Her itme ayağında yön Nav2 ile yeniden hizalanır. Sağ bölmedeki son yatay itmelerde yaklaşma mesafesi 0.30 m seçilerek şasinin x=0.90 m iç duvarına taşması önlenir; kırmızı küpün üst bölmeye dönüş yaklaşması da x=1.50 m koridorundan yapılır. Robot resmî görev sırasında teleoperasyon kullanmaz.
 
@@ -103,7 +120,7 @@ Algılama derinliği, RGB görüntüsünde küpün bilinen 0.18 m genişliğinde
 
 ## Önemli notlar / doğrulama
 
-Bu paket kaynak kodu ve başlatma yapılandırmalarını sağlar. ROS 2, Gazebo Harmonic ve Nav2 bu çalışma ortamında kurulu olmadığı için burada gerçek Gazebo koşusu/colcon derlemesi yürütülemedi. Ubuntu üzerinde kurulumdan sonra ilk yapılacak doğrulama `./build.sh`, ardından `./run_simulation.sh` ve SLAM/Nav2 akışıdır. Paket içinde sentetik bir referans harita vardır; gerçek simülasyonda SLAM Toolbox ile yeniden haritalama önerilir.
+SLAM başlatma dosyası, upstream `slam_toolbox/online_async_launch.py` dosyasını kullanır; böylece SLAM Toolbox lifecycle düğümü otomatik configure/activate edilir. Bu paket kaynak kodu ve başlatma yapılandırmalarını sağlar. ROS 2, Gazebo Harmonic ve Nav2 bu çalışma ortamında kurulu olmadığı için burada gerçek Gazebo koşusu/colcon derlemesi yürütülemedi. Ubuntu üzerinde kurulumdan sonra ilk yapılacak doğrulama `./build.sh`, ardından `./run_simulation.sh` ve SLAM/Nav2 akışıdır. Paket içinde sentetik bir referans harita vardır; gerçek simülasyonda SLAM Toolbox ile yeniden haritalama önerilir.
 
 ## Klasör yapısı
 
@@ -126,7 +143,8 @@ ros2_autonomous_pusher/
 
 - `gz sim` açılmıyorsa ekran kartı sürücüsü / OGRE2 render desteğini kontrol edin; GUI'siz sunucu için Gazebo headless yapılandırması gerekebilir.
 - Nav2 `navigate_to_pose` action'ı görünmüyorsa `run_navigation.sh` terminalindeki lifecycle düğümlerinin `active` olmasını bekleyin.
-- Robot haritada yanlış konumdaysa AMCL initial pose değerlerini `config/nav2_params.yaml` içindeki `amcl.initial_pose` bölümünden düzeltin.
+- SLAM ile kaydedilmiş `competition_map.yaml` için başlangıç map pozu `(0, 0, 0)`; paket içindeki `reference_map.yaml` için başlangıç dünya pozu `(-2.4, -1.4, 0)` kullanılır. Harita tipine göre `run_navigation.sh` ilgili Nav2 parametre dosyasını seçer.
+- `collision_monitor` aktif değilse `nav2_params.yaml` içindeki `collision_monitor` parametrelerini, `/scan` topic'ini ve `/cmd_vel_smoothed → /cmd_vel` komut zincirini kontrol edin.
 - Kamera topiclerini `ros2 topic hz /camera/image` ve `ros2 run rqt_image_view rqt_image_view` ile kontrol edin.
 - Küp algılaması için `/detections/<renk>` topiclerini `ros2 topic echo` ile kontrol edin.
 - Teleop yalnızca SLAM haritalama veya resmî görev başlamadan önceki hazırlık içindir; otonom görev sırasında kullanmayın.
@@ -158,3 +176,29 @@ güncellenir ve `competition_map.yaml` / `competition_map.pgm` dosyalarına kayd
 ve hızlar `coverage_explorer.py` parametrelerinden ayarlanabilir. Harita kaydedilmeden önce
 `/map` yayınının oluşması zorunludur. Ardından yarışma aşamasını kayıtlı haritayla başlatmak
 için `./run_navigation.sh src/pushbot_bringup/maps/competition_map.yaml` kullanın.
+
+## Cube detector update (v3)
+
+The RGB detector now treats HSV color as a candidate mask only. It rejects thin
+colored field/target borders using bounding-box aspect ratio, fill ratio,
+convex-hull solidity and minimum pixel dimensions, then requires a spatially
+stable candidate across three consecutive camera frames before publishing a
+cube centre. This prevents the blue target outline from being treated as the
+blue cube. A visual diagnostic stream is available at
+`/camera/detections/debug`; open it in `rqt_image_view` to see accepted cube
+candidates and their confirmation count. If a cube is outside the camera
+field of view, no detection is intentionally published.
+
+After rebuilding, inspect the debug stream and detections while the robot is
+at the cube approach pose. Camera calibration and the physical camera angle
+must still be verified in Gazebo; this environment cannot run ROS 2/Gazebo.
+
+### Nav2 Jazzy: docking server intentionally disabled
+
+The competition task does not include charging-dock operations. The navigation
+bringup therefore uses the package-local `navigation_no_docking.launch.py`
+instead of Nav2's stock `navigation_launch.py`. It starts the standard
+controller, smoother, planner, behavior, BT navigator, waypoint follower,
+velocity smoother, and collision monitor, but deliberately does not launch
+`opennav_docking` or add `docking_server` to the navigation lifecycle manager.
+This avoids a startup failure when no charging-dock plugins are configured.

@@ -10,4 +10,5 @@ setup(name=package_name, version='1.0.0', packages=[package_name],
           'task_manager = pushbot_autonomy.task_manager:main',
           'odom_tf_broadcaster = pushbot_autonomy.odom_tf_broadcaster:main',
           'coverage_explorer = pushbot_autonomy.coverage_explorer:main',
+          'cmd_vel_mux = pushbot_autonomy.cmd_vel_mux:main',
       ]})

@@ -36,6 +36,7 @@ sudo apt-get install -y \
   ros-jazzy-ros-gz \
   ros-jazzy-navigation2 \
   ros-jazzy-nav2-bringup \
+  ros-jazzy-nav2-collision-monitor \
   ros-jazzy-slam-toolbox \
   ros-jazzy-xacro \
   ros-jazzy-robot-state-publisher \
