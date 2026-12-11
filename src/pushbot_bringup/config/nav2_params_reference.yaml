@@ -113,7 +113,7 @@ local_costmap:
       width: 3
       height: 4
       resolution: 0.05
-      footprint: '[[0.27, 0.17], [0.27, -0.17], [-0.20, -0.17], [-0.20, 0.17]]'
+      footprint: '[[0.47, 0.16], [0.47, -0.16], [-0.20, -0.16], [-0.20, 0.16]]'
       plugins:
       - obstacle_layer
       - inflation_layer
@@ -146,7 +146,7 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_link
       resolution: 0.05
-      footprint: '[[0.27, 0.17], [0.27, -0.17], [-0.20, -0.17], [-0.20, 0.17]]'
+      footprint: '[[0.47, 0.16], [0.47, -0.16], [-0.20, -0.16], [-0.20, 0.16]]'
       track_unknown_space: false
       plugins:
       - static_layer

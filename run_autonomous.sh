@@ -2,6 +2,14 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")"
 
+# Prevent two copies of the complete mission from spawning duplicate robots.
+LOCK_FILE="/tmp/pushbot_simulation.lock"
+exec 8>"$LOCK_FILE"
+if ! flock -n 8; then
+  echo "ERROR: run_autonomous.sh is already running; refusing to spawn a second robot." >&2
+  exit 1
+fi
+
 # One-command software simulation + localization + Nav2 + cube-pushing mission.
 # No physical robot drivers are started. Gazebo communicates only through ROS-GZ.
 set +u
@@ -29,19 +37,42 @@ fi
 mkdir -p logs
 SIM_PID=""
 NAV_PID=""
-cleanup() {
-  echo
-  echo "Stopping ROS 2 simulation processes..."
-  [[ -n "$NAV_PID" ]] && kill "$NAV_PID" 2>/dev/null || true
-  [[ -n "$SIM_PID" ]] && kill "$SIM_PID" 2>/dev/null || true
-  [[ -n "$NAV_PID" ]] && wait "$NAV_PID" 2>/dev/null || true
-  [[ -n "$SIM_PID" ]] && wait "$SIM_PID" 2>/dev/null || true
+TASK_PID=""
+CLEANING=0
+stop_group() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  # Launches are started with setsid, so their ROS/Gazebo descendants share
+  # one process group and are stopped together (not just the ros2 parent).
+  kill -TERM -- "-$pid" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+cleanup() {
+  [[ "$CLEANING" -eq 0 ]] || return 0
+  CLEANING=1
+  trap - EXIT INT TERM
+  echo
+  echo "Stopping mission, Nav2 and Gazebo process groups..."
+  stop_group "$TASK_PID"
+  stop_group "$NAV_PID"
+  stop_group "$SIM_PID"
+  for pid in "$TASK_PID" "$NAV_PID" "$SIM_PID"; do
+    [[ -n "$pid" ]] || continue
+    for _ in $(seq 1 30); do
+      kill -0 -- "-$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  echo "All processes started by this run have been stopped."
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "[1/4] Starting Gazebo Harmonic + virtual pusher robot..."
-ros2 launch pushbot_bringup simulation.launch.py \
-  >logs/simulation.log 2>&1 &
+setsid ros2 launch pushbot_bringup simulation.launch.py \
+  >logs/simulation.log 2>&1 8>&- &
 SIM_PID=$!
 
 echo "[2/4] Waiting for LiDAR and odometry..."
@@ -66,9 +97,9 @@ for _ in $(seq 1 30); do
 done
 
 echo "[3/4] Starting AMCL + Nav2 (map: $MAP)..."
-ros2 launch pushbot_bringup navigation.launch.py \
+setsid ros2 launch pushbot_bringup navigation.launch.py \
   map:="$(realpath "$MAP")" params_file:="$(realpath "$PARAMS")" \
-  >logs/navigation.log 2>&1 &
+  >logs/navigation.log 2>&1 8>&- &
 NAV_PID=$!
 
 echo "Waiting for Nav2 action server and AMCL localization..."
@@ -96,6 +127,10 @@ if [[ "$AMCL_READY" -ne 1 ]]; then
   exit 5
 fi
 
-echo "[4/4] Starting autonomous cube mission: green -> blue -> red."
+echo "[4/4] Starting autonomous cube mission: green -> red -> blue."
 echo "Gazebo window stays open. Press Ctrl+C here to stop everything."
-ros2 run pushbot_autonomy task_manager --ros-args -p use_sim_time:=true
+setsid ros2 run pushbot_autonomy task_manager --ros-args -p use_sim_time:=true 8>&- &
+TASK_PID=$!
+wait "$TASK_PID" || TASK_STATUS=$?
+TASK_STATUS="${TASK_STATUS:-0}"
+exit "$TASK_STATUS"

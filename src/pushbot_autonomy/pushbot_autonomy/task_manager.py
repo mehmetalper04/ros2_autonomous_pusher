@@ -25,20 +25,22 @@ class CubeTaskManager(Node):
     CUBE_HALF_SIZE_M = 0.09
     DELIVERY_MARGIN_M = 0.01
 
+    # Reference competition scenario (robotik-main/docs/PROJECT_STATUS_TR.md
+    # and src/competition_bringup/scripts/push_routes.py):
+    # green first, then red, then blue; cube and target centres are copied
+    # from the reference arena coordinates.
     CUBES = {
-        # Green is cleared first because its starting point occupies the blue cube's corridor.
-        # Red/blue move through the centre opening only as far as x=1.50, then turn in the right bay.
         'green': {
-            'start': (-1.6, 0.0),
-            'route': [(2.35, 0.0)],
-        },
-        'blue': {
-            'start': (-1.6, -1.2),
-            'route': [(-1.6, 0.0), (1.50, 0.0), (1.50, -1.2), (2.35, -1.2)],
+            'start': (-1.60, 0.00),
+            'route': [(2.35, -0.10)],
         },
         'red': {
-            'start': (-1.6, 1.2),
-            'route': [(-1.6, 0.0), (1.50, 0.0), (1.50, 1.2), (2.35, 1.2)],
+            'start': (-1.60, 1.20),
+            'route': [(-0.40, -0.05), (1.60, -0.10), (2.35, 1.20)],
+        },
+        'blue': {
+            'start': (-1.60, -1.20),
+            'route': [(-0.45, -0.05), (1.60, -0.40), (2.35, -1.20)],
         },
     }
 
@@ -365,7 +367,7 @@ class CubeTaskManager(Node):
     def execute(self):
         self.mission_deadline = time.monotonic() + self.TASK_TIME_LIMIT_SEC
         self.get_logger().info(
-            'Otonom görev başlıyor: yeşil → mavi → kırmızı. '
+            'Otonom görev başlıyor: yeşil → kırmızı → mavi. '
             'Toplam görev süresi 480 saniye.'
         )
 
@@ -417,23 +419,18 @@ class CubeTaskManager(Node):
 
                 # Explicit transit waypoints avoid routing through low cubes that
                 # are intentionally below the LiDAR scan plane.
-                if color == 'blue' and seg_index == 0:
-                    if not self._navigate_world(-2.30, 0.0, yaw_world):
-                        self.get_logger().warning('Mavi: orta koridor geçiş noktası başarısız.')
+                if color == 'red' and seg_index == 0:
+                    # Reference scenario: enter the upper lane from its west side.
+                    if not self._navigate_world(-2.30, 0.55, yaw_world):
+                        self.get_logger().warning('Kırmızı: üst koridor geçiş noktası başarısız.')
                         break
-                    stage_x_world, stage_y_world = -2.30, -1.59
-                elif color == 'red' and seg_index == 0:
-                    if not self._navigate_world(1.50, -0.35, yaw_world):
-                        self.get_logger().warning('Kırmızı: sağ bölme geçiş noktası başarısız.')
+                    stage_x_world, stage_y_world = -2.35, 1.40
+                elif color == 'blue' and seg_index == 0:
+                    # Reference scenario: enter the lower lane from its west side.
+                    if not self._navigate_world(-2.30, -0.55, yaw_world):
+                        self.get_logger().warning('Mavi: alt koridor geçiş noktası başarısız.')
                         break
-                    if not self._navigate_world(-0.70, -0.35, yaw_world):
-                        self.get_logger().warning('Kırmızı: orta geçit geçiş noktası başarısız.')
-                        break
-                elif color == 'red' and seg_index == 2:
-                    # Enter the upper right bay at x=1.50, keeping the robot rear
-                    # clear of the x=0.90 wall.
-                    stage_x_world = approach_x_world
-                    stage_y_world = approach_y_world - 0.50
+                    stage_x_world, stage_y_world = -2.35, -1.40
 
                 self.get_logger().info(
                     f'{color}: hazırlık ({stage_x_world:.2f}, {stage_y_world:.2f}), '
