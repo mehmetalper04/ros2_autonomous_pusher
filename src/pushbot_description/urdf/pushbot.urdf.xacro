@@ -33,13 +33,15 @@
     <parent link="base_link"/><child link="right_wheel_link"/><origin xyz="0 -${track_width/2} -0.10"/><axis xyz="0 1 0"/><limit effort="20" velocity="20"/><dynamics damping="0.02" friction="0.0"/>
   </joint>
 
-  <!-- Passive rear support caster. -->
+  <!-- Passive rear support caster. Keep rolling resistance low so the fixed
+       spherical caster does not scrub the floor during differential turns. -->
   <link name="caster_link">
     <inertial><origin xyz="0 0 0"/><mass value="0.08"/><inertia ixx="0.00002" ixy="0" ixz="0" iyy="0.00002" iyz="0" izz="0.00002"/></inertial>
     <visual><geometry><sphere radius="0.025"/></geometry><material name="wheel_black"/></visual>
     <collision><geometry><sphere radius="0.025"/></geometry></collision>
   </link>
   <joint name="caster_fixed_joint" type="fixed"><parent link="base_link"/><child link="caster_link"/><origin xyz="-0.14 0 -0.125"/></joint>
+  <gazebo reference="caster_link"><mu1>0.05</mu1><mu2>0.05</mu2></gazebo>
 
   <!-- Fixed passive pusher: no arm, gripper or moving manipulator. -->
   <link name="pusher_link">
@@ -70,6 +72,10 @@
       <min_linear_velocity>-0.8</min_linear_velocity>
       <max_angular_velocity>1.5</max_angular_velocity>
       <min_angular_velocity>-1.5</min_angular_velocity>
+      <max_linear_acceleration>0.6</max_linear_acceleration>
+      <min_linear_acceleration>-0.6</min_linear_acceleration>
+      <max_angular_acceleration>1.2</max_angular_acceleration>
+      <min_angular_acceleration>-1.2</min_angular_acceleration>
       <odom_publish_frequency>30</odom_publish_frequency>
     </plugin>
   </gazebo>

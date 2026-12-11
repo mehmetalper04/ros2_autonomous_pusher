@@ -39,7 +39,6 @@ def generate_launch_description():
         'planner_server',
         'behavior_server',
         'velocity_smoother',
-        'collision_monitor',
         'bt_navigator',
         'waypoint_follower',
     ]
@@ -66,10 +65,12 @@ def generate_launch_description():
              name='bt_navigator', remappings=remappings, **common),
         Node(package='nav2_waypoint_follower', executable='waypoint_follower',
              name='waypoint_follower', remappings=remappings, **common),
+        # The controller and behavior server publish cmd_vel_nav.  The smoother
+        # must subscribe to that exact topic and publish cmd_vel_smoothed;
+        # cmd_vel_mux consumes the latter and owns the simulator /cmd_vel.
         Node(package='nav2_velocity_smoother', executable='velocity_smoother',
-             name='velocity_smoother', remappings=remappings + [('cmd_vel', 'cmd_vel_nav')], **common),
-        Node(package='nav2_collision_monitor', executable='collision_monitor',
-             name='collision_monitor', remappings=remappings, **common),
+             name='velocity_smoother',
+             remappings=remappings + [('cmd_vel', 'cmd_vel_nav')], **common),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
              name='lifecycle_manager_navigation', output='screen',
              arguments=['--ros-args', '--log-level', log_level],

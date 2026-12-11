@@ -47,7 +47,7 @@ class CubeTaskManager(Node):
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
 
         # The command mux gives this task channel priority while it is fresh,
-        # then sends the selected command through Collision Monitor to /cmd_vel.
+        # then sends the selected command directly to Gazebo DiffDrive on /cmd_vel.
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel_task', 10)
 
         self.tf_buffer = Buffer()
