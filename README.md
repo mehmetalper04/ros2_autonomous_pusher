@@ -16,8 +16,8 @@ Proje fiziksel robot sürücüsü veya gerçek donanım bağlantısı başlatmaz
 ## Kurulum ve derleme
 
 ```bash
-chmod +x ./*.sh
-./install_ubuntu.sh
+chmod +x *.sh
+./install.sh
 ./build.sh
 ```
 
@@ -35,7 +35,7 @@ Bu komut sırasıyla:
 2. LiDAR ve odometri verisinin geldiğini kontrol eder.
 3. Referans haritayla AMCL + Nav2'yi başlatır.
 4. Nav2 eylem sunucusu ve AMCL konumu hazır olana kadar bekler.
-5. Otonom görev yöneticisini başlatır: yeşil → mavi → kırmızı küp.
+5. Otonom görev yöneticisini başlatır: yeşil → kırmızı → mavi küp.
 
 Gazebo penceresi açık kalır. Tüm sistemi durdurmak için komut terminalinde `Ctrl+C` kullanın.
 Simülasyon ve navigasyon günlükleri `logs/simulation.log` ve `logs/navigation.log` dosyalarına yazılır.
