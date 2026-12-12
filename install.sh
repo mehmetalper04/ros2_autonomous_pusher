@@ -46,6 +46,8 @@ sudo apt-get install -y \
   ros-jazzy-nav2-collision-monitor \
   ros-jazzy-slam-toolbox \
   ros-jazzy-xacro \
+  ros-jazzy-rviz2 \
+  ros-jazzy-nav2-rviz-plugins \
   ros-jazzy-robot-state-publisher \
   ros-jazzy-tf2-ros \
   ros-jazzy-tf2-geometry-msgs \

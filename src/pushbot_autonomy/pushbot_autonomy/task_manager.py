@@ -1,55 +1,68 @@
+"""Autonomous cube-pushing mission (CSE412/BYM412 competition).
+
+State machine per cube (green -> red -> blue), plan taken from field_geometry.PLAN:
+
+  STAGE      Nav2 to optional waypoints that keep the approach path off the cube
+             (the 18 cm cubes are below the 0.25 m LiDAR plane, so Nav2 does not
+             see them).
+  APPROACH   Nav2 NavigateToPose to the stand-off pose behind the cube.
+  REFINE     Camera detection (HSV + 18 cm cube model) corrects the cube position
+             if it is within 25 cm of the nominal one; otherwise the nominal
+             (fixed-field) position is used.
+  ALIGN      Rotate in place to the push direction.
+  PUSH       Low-speed closed-loop line following (AMCL pose) until the cube
+             centre, estimated from the pusher geometry, reaches the leg target.
+  BACK-OFF   Reverse 0.25 m so the next Nav2 manoeuvre cannot hit the cube.
+  VERIFY     (best effort) camera confirms the cube is fully inside its goal.
+
+The 8 minute budget is enforced; a cube that cannot be handled is skipped so the
+remaining cubes still get their chance.  No manual commands are used.
+"""
 import math
 import threading
 import time
 
 import rclpy
-from rclpy.node import Node
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PointStamped, PoseStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import ClearEntireCostmap
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.time import Time
-from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped, PointStamped, Twist
-from nav2_msgs.action import NavigateToPose
-from tf2_ros import Buffer, TransformListener, TransformException
-import tf2_geometry_msgs  # registers PointStamped transforms for tf2
+from tf2_ros import Buffer, TransformException, TransformListener
+import tf2_geometry_msgs  # noqa: F401  (registers PointStamped transforms)
+
+from pushbot_autonomy import field_geometry as fg
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
 class CubeTaskManager(Node):
-    """Navigate behind each cube, then push it into its matching target region."""
-
-    # All task waypoints below are written in the competition-world frame.
-    # At task start, the robot must still be at the prescribed world pose.
-    WORLD_START_POSE = (-2.4, -1.4, 0.0)
     TASK_TIME_LIMIT_SEC = 8.0 * 60.0
-    GOAL_HALF_SIZE_M = 0.30
-    CUBE_HALF_SIZE_M = 0.09
-    DELIVERY_MARGIN_M = 0.01
-
-    # Reference competition scenario (robotik-main/docs/PROJECT_STATUS_TR.md
-    # and src/competition_bringup/scripts/push_routes.py):
-    # green first, then red, then blue; cube and target centres are copied
-    # from the reference arena coordinates.
-    CUBES = {
-        'green': {
-            'start': (-1.60, 0.00),
-            'route': [(2.35, -0.10)],
-        },
-        'red': {
-            'start': (-1.60, 1.20),
-            'route': [(-0.40, -0.05), (1.60, -0.10), (2.35, 1.20)],
-        },
-        'blue': {
-            'start': (-1.60, -1.20),
-            'route': [(-0.45, -0.05), (1.60, -0.40), (2.35, -1.20)],
-        },
-    }
+    BACKOFF_M = 0.25
+    GOAL_MARGIN_M = 0.02
 
     def __init__(self):
-        super().__init__('cube_task_manager')
-        self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        super().__init__('cube_task_manager',
+                         parameter_overrides=[Parameter('use_sim_time', value=True)])
+        self.declare_parameter('push_speed', 0.12)
+        self.declare_parameter('nav_retries', 2)
 
-        # The command mux gives this task channel priority while it is fresh,
-        # then sends the selected command directly to Gazebo DiffDrive on /cmd_vel.
+        self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.clear_clients = [
+            self.create_client(ClearEntireCostmap, '/global_costmap/clear_entirely_global_costmap'),
+            self.create_client(ClearEntireCostmap, '/local_costmap/clear_entirely_local_costmap'),
+        ]
+        # cmd_vel_mux gives this channel priority while it is fresh.
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel_task', 10)
 
         self.tf_buffer = Buffer()
@@ -57,460 +70,370 @@ class CubeTaskManager(Node):
         self.latest = {}
         self.latest_lock = threading.Lock()
 
-        self.mission_deadline = None
-        self.world_to_map_yaw = 0.0
-        self.world_to_map_tx = 0.0
-        self.world_to_map_ty = 0.0
-        self.transform_ready = False
+        self.deadline = None            # node-clock (sim) seconds
+        self.w2m_yaw = 0.0
+        self.w2m_tx = 0.0
+        self.w2m_ty = 0.0
 
-        for color in self.CUBES:
+        for color in fg.ORDER:
             self.create_subscription(
-                PointStamped,
-                f'/detections/{color}',
-                lambda msg, c=color: self._on_detection(c, msg),
-                10,
-            )
-        self.get_logger().info(
-            'Task manager ready. Start it only after Nav2 localization is active '
-            'and the robot is at the competition start pose.'
-        )
+                PointStamped, f'/detections/{color}',
+                lambda msg, c=color: self._on_detection(c, msg), 10)
+        self.get_logger().info('Task manager ready (waiting for map->base_link).')
+
+    # ---------------------------------------------------------------- utils
+    def _now(self):
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def _remaining(self):
+        if self.deadline is None:
+            return self.TASK_TIME_LIMIT_SEC
+        return max(0.0, self.deadline - self._now())
 
     def _on_detection(self, color, msg):
         with self.latest_lock:
             self.latest[color] = (msg, time.monotonic())
 
-    @staticmethod
-    def _wrap(angle):
-        return math.atan2(math.sin(angle), math.cos(angle))
+    def _w2m_point(self, x, y):
+        c, s = math.cos(self.w2m_yaw), math.sin(self.w2m_yaw)
+        return (c * x - s * y + self.w2m_tx, s * x + c * y + self.w2m_ty)
 
-    @staticmethod
-    def _yaw(q):
-        return math.atan2(
-            2.0 * (q.w * q.z + q.x * q.y),
-            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
-        )
-
-    def _remaining_time(self):
-        if self.mission_deadline is None:
-            return self.TASK_TIME_LIMIT_SEC
-        return max(0.0, self.mission_deadline - time.monotonic())
-
-    def _world_to_map_point(self, x, y):
-        c = math.cos(self.world_to_map_yaw)
-        s = math.sin(self.world_to_map_yaw)
-        return (
-            c * x - s * y + self.world_to_map_tx,
-            s * x + c * y + self.world_to_map_ty,
-        )
-
-    def _world_to_map_vector(self, x, y):
-        c = math.cos(self.world_to_map_yaw)
-        s = math.sin(self.world_to_map_yaw)
-        return (c * x - s * y, s * x + c * y)
-
-    def _navigate_world(self, x, y, yaw, timeout=100.0):
-        map_x, map_y = self._world_to_map_point(x, y)
-        map_yaw = self._wrap(yaw + self.world_to_map_yaw)
-        return self._navigate(map_x, map_y, map_yaw, timeout=timeout)
-
-    def _calibrate_world_to_map(self, timeout=12.0):
-        """Align competition-world coordinates to the currently localized map frame.
-
-        SLAM Toolbox maps normally place the robot's pose at mapping start near
-        (0, 0), whereas the supplied reference map uses Gazebo world coordinates.
-        Deriving the rigid 2-D transform from the known competition start pose
-        supports both map types without assuming their origins are identical.
-        """
-        end = time.monotonic() + min(timeout, self._remaining_time())
-        world_x, world_y, world_yaw = self.WORLD_START_POSE
-        last_error = None
-        while rclpy.ok() and time.monotonic() < end:
-            try:
-                map_x, map_y, map_yaw = self._robot_pose()
-                self.world_to_map_yaw = self._wrap(map_yaw - world_yaw)
-                c = math.cos(self.world_to_map_yaw)
-                s = math.sin(self.world_to_map_yaw)
-                self.world_to_map_tx = map_x - (c * world_x - s * world_y)
-                self.world_to_map_ty = map_y - (s * world_x + c * world_y)
-                self.transform_ready = True
-                self.get_logger().info(
-                    'World→map kalibrasyonu: tx=%.3f, ty=%.3f, yaw=%.3f rad '
-                    '(robot map pose %.3f, %.3f, %.3f).'
-                    % (self.world_to_map_tx, self.world_to_map_ty,
-                       self.world_to_map_yaw, map_x, map_y, map_yaw)
-                )
-                return True
-            except TransformException as exc:
-                last_error = exc
-                time.sleep(0.15)
-        self.get_logger().error(
-            'map→base_link TF alınamadı; görev güvenli biçimde başlatılmadı. '
-            f'Son TF hatası: {last_error}'
-        )
-        return False
-
-    def _get_cube_map(self, color, max_age=0.8):
-        with self.latest_lock:
-            item = self.latest.get(color)
-        if item is None or (time.monotonic() - item[1]) > max_age:
-            return None
-        msg = PointStamped()
-        msg.header = item[0].header
-        msg.point = item[0].point
-        try:
-            return self.tf_buffer.transform(
-                msg, 'map', timeout=Duration(seconds=0.25)
-            )
-        except TransformException as exc:
-            self.get_logger().debug(f'TF for {color} unavailable: {exc}')
-            return None
+    def _m2w_point(self, x, y):
+        c, s = math.cos(-self.w2m_yaw), math.sin(-self.w2m_yaw)
+        px, py = x - self.w2m_tx, y - self.w2m_ty
+        return (c * px - s * py, s * px + c * py)
 
     def _robot_pose(self):
-        tf = self.tf_buffer.lookup_transform(
-            'map', 'base_link', Time(), timeout=Duration(seconds=0.4)
-        )
-        return (
-            tf.transform.translation.x,
-            tf.transform.translation.y,
-            self._yaw(tf.transform.rotation),
-        )
+        tf = self.tf_buffer.lookup_transform('map', 'base_link', Time(),
+                                             timeout=Duration(seconds=0.5))
+        t = tf.transform
+        return t.translation.x, t.translation.y, yaw_of(t.rotation)
+
+    def _pose_or_none(self):
+        try:
+            return self._robot_pose()
+        except TransformException:
+            return None
+
+    def _publish(self, v=0.0, w=0.0):
+        msg = Twist()
+        msg.linear.x = float(v)
+        msg.angular.z = float(w)
+        self.cmd_pub.publish(msg)
 
     def _stop(self):
-        zero = Twist()
-        for _ in range(4):
-            self.cmd_pub.publish(zero)
+        for _ in range(5):
+            self._publish()
             time.sleep(0.04)
 
-    def _navigate(self, x, y, yaw, timeout=100.0):
-        remaining = self._remaining_time()
-        if remaining <= 0.0:
-            self.get_logger().warning('Sekiz dakikalık görev süresi doldu.')
-            return False
-        server_wait = min(5.0, remaining)
-        if not self.nav.wait_for_server(timeout_sec=server_wait):
-            self.get_logger().error(
-                'Nav2 navigate_to_pose action server bulunamadı. '
-                'Önce run_navigation.sh çalıştırın.'
-            )
-            return False
+    # ------------------------------------------------------------ calibration
+    def _calibrate(self, timeout=20.0):
+        """Derive the world->map rigid transform from the known start pose."""
+        wx, wy, wyaw = fg.START_POSE
+        end = time.monotonic() + timeout
+        err = None
+        while rclpy.ok() and time.monotonic() < end:
+            try:
+                mx, my, myaw = self._robot_pose()
+            except TransformException as exc:
+                err = exc
+                time.sleep(0.2)
+                continue
+            self.w2m_yaw = wrap(myaw - wyaw)
+            c, s = math.cos(self.w2m_yaw), math.sin(self.w2m_yaw)
+            self.w2m_tx = mx - (c * wx - s * wy)
+            self.w2m_ty = my - (s * wx + c * wy)
+            self.get_logger().info(
+                'world->map: t=(%.3f, %.3f) yaw=%.3f (robot map pose %.3f, %.3f, %.3f)'
+                % (self.w2m_tx, self.w2m_ty, self.w2m_yaw, mx, my, myaw))
+            return True
+        self.get_logger().error(f'map->base_link TF unavailable, mission not started: {err}')
+        return False
 
+    # -------------------------------------------------------------- detection
+    def _cube_map(self, color, max_age=1.0):
+        with self.latest_lock:
+            item = self.latest.get(color)
+        if item is None or time.monotonic() - item[1] > max_age:
+            return None
+        try:
+            pt = self.tf_buffer.transform(item[0], 'map', timeout=Duration(seconds=0.25))
+        except TransformException:
+            return None
+        return pt.point.x, pt.point.y, item[0].header.stamp
+
+    def _observe_cube(self, color, near_world, timeout=3.0, gate=0.25):
+        """Return the camera cube position (world frame) if close to near_world."""
+        end = time.monotonic() + min(timeout, self._remaining())
+        samples = []
+        last = None
+        while rclpy.ok() and time.monotonic() < end and len(samples) < 5:
+            obs = self._cube_map(color, max_age=0.5)
+            if obs is not None and (obs[2].sec, obs[2].nanosec) != last:
+                last = (obs[2].sec, obs[2].nanosec)
+                wx, wy = self._m2w_point(obs[0], obs[1])
+                if math.hypot(wx - near_world[0], wy - near_world[1]) <= gate:
+                    samples.append((wx, wy))
+            time.sleep(0.1)
+        if len(samples) < 3:
+            return None
+        xs = sorted(p[0] for p in samples)
+        ys = sorted(p[1] for p in samples)
+        return xs[len(xs) // 2], ys[len(ys) // 2]
+
+    # ------------------------------------------------------------- navigation
+    def _clear_costmaps(self):
+        for client in self.clear_clients:
+            if client.service_is_ready():
+                client.call_async(ClearEntireCostmap.Request())
+        time.sleep(0.3)
+
+    def _navigate_once(self, x, y, yaw, timeout):
+        if self._remaining() <= 0.0:
+            return False
+        if not self.nav.wait_for_server(timeout_sec=min(5.0, self._remaining())):
+            self.get_logger().error('navigate_to_pose action server not available.')
+            return False
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
-        goal.pose.header.frame_id = 'map'
-        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.header.frame_id = 'map'          # stamp 0 -> "latest TF"
         goal.pose.pose.position.x = float(x)
         goal.pose.pose.position.y = float(y)
         goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
 
-        accepted_event = threading.Event()
         state = {}
-        future = self.nav.send_goal_async(goal)
+        accepted = threading.Event()
+        finished = threading.Event()
 
-        def on_goal_response(done_future):
+        def on_goal(fut):
             try:
-                state['handle'] = done_future.result()
-            except Exception as exc:  # keep the worker thread from hanging on a failed future
+                state['handle'] = fut.result()
+            except Exception as exc:  # noqa: BLE001
                 state['error'] = exc
-            finally:
-                accepted_event.set()
+            accepted.set()
 
-        future.add_done_callback(on_goal_response)
-        if not accepted_event.wait(timeout=min(10.0, self._remaining_time())):
-            self.get_logger().error('Nav2 hedef kabul yanıtı zaman aşımına uğradı.')
+        def on_result(fut):
+            try:
+                state['result'] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                state['error'] = exc
+            finished.set()
+
+        self.nav.send_goal_async(goal).add_done_callback(on_goal)
+        if not accepted.wait(timeout=10.0):
+            self.get_logger().error('Nav2 goal response timed out.')
             return False
         handle = state.get('handle')
-        if handle is None:
-            self.get_logger().error(f'Nav2 hedef yanıtı alınamadı: {state.get("error")}')
+        if handle is None or not handle.accepted:
+            self.get_logger().warning('Nav2 rejected the goal.')
             return False
-        if not handle.accepted:
-            self.get_logger().warning('Nav2 hedefi reddetti.')
-            return False
-
-        result_event = threading.Event()
-        future_result = handle.get_result_async()
-
-        def on_result(done_future):
-            try:
-                state['result'] = done_future.result()
-            except Exception as exc:
-                state['result_error'] = exc
-            finally:
-                result_event.set()
-
-        future_result.add_done_callback(on_result)
-        wait_time = min(timeout, self._remaining_time())
-        if wait_time <= 0.0 or not result_event.wait(timeout=wait_time):
-            self.get_logger().warning('Navigasyon zaman aşımına uğradı; hedef iptal ediliyor.')
+        handle.get_result_async().add_done_callback(on_result)
+        if not finished.wait(timeout=max(1.0, min(timeout, self._remaining()))):
+            self.get_logger().warning('Navigation timed out; cancelling goal.')
             handle.cancel_goal_async()
+            time.sleep(0.5)
             return False
         result = state.get('result')
-        if result is None:
-            self.get_logger().error(f'Nav2 sonuç hatası: {state.get("result_error")}')
-            return False
-        return result.status == GoalStatus.STATUS_SUCCEEDED
+        ok = result is not None and result.status == GoalStatus.STATUS_SUCCEEDED
+        if ok:
+            time.sleep(0.4)     # let the velocity smoother bring the robot to rest
+        return ok
 
-    def _wait_detection(self, color, timeout=8.0):
-        end = time.monotonic() + min(timeout, self._remaining_time())
-        while rclpy.ok() and time.monotonic() < end:
-            point = self._get_cube_map(color, max_age=1.0)
-            if point is not None:
-                return point
-            time.sleep(0.1)
-        return None
-
-    def _inside_goal_region(self, cube_point, goal_center):
-        # A 0.18 m cube must fit completely inside the 0.60 m square:
-        # |centre offset| <= 0.30 - 0.09. Keep a 1 cm safety margin.
-        allowed = (
-            self.GOAL_HALF_SIZE_M - self.CUBE_HALF_SIZE_M
-            - self.DELIVERY_MARGIN_M
-        )
-        return (
-            abs(cube_point.point.x - goal_center[0]) <= allowed
-            and abs(cube_point.point.y - goal_center[1]) <= allowed
-        )
-
-    def _verify_delivery(self, color, goal_center, timeout=4.0):
-        """Require three fresh camera detections inside the complete-cube goal bounds."""
-        end = time.monotonic() + min(timeout, self._remaining_time())
-        consecutive = 0
-        last_stamp = None
-        while rclpy.ok() and time.monotonic() < end:
-            cube = self._get_cube_map(color, max_age=0.55)
-            if cube is None:
-                consecutive = 0
-            else:
-                stamp = (cube.header.stamp.sec, cube.header.stamp.nanosec)
-                if stamp != last_stamp:
-                    last_stamp = stamp
-                    if self._inside_goal_region(cube, goal_center):
-                        consecutive += 1
-                        if consecutive >= 3:
-                            self.get_logger().info(
-                                f'{color.upper()}: küpün tamamı hedef bölgesinde '
-                                '3 taze kamera ölçümüyle doğrulandı.'
-                            )
-                            return True
-                    else:
-                        consecutive = 0
-            time.sleep(0.08)
-        self.get_logger().warning(
-            f'{color.upper()}: küpün tamamının hedef içinde olduğu kamera ile doğrulanamadı.'
-        )
+    def _navigate_world(self, x, y, yaw, timeout=70.0):
+        mx, my = self._w2m_point(x, y)
+        myaw = wrap(yaw + self.w2m_yaw)
+        for attempt in range(int(self.get_parameter('nav_retries').value) + 1):
+            if self._navigate_once(mx, my, myaw, timeout):
+                return True
+            if self._remaining() <= 0.0:
+                return False
+            self.get_logger().warning(
+                f'Nav2 goal ({x:.2f},{y:.2f}) failed (attempt {attempt + 1}); clearing costmaps.')
+            self._clear_costmaps()
         return False
 
-    def _push_segment(self, color, target, direction, goal_center=None,
-                      max_duration=100.0):
-        dx, dy = direction
-        length = math.hypot(dx, dy)
-        if length < 1e-6:
-            return True
-        dx, dy = dx / length, dy / length
-        yaw_goal = math.atan2(dy, dx)
-        self.get_logger().info(
-            f'{color}: itme ayağı hedefi ({target[0]:.2f}, {target[1]:.2f}) map'
-        )
-        start_time = time.monotonic()
-        segment_deadline = start_time + min(max_duration, self._remaining_time())
-        last_seen = start_time
-        while rclpy.ok() and time.monotonic() < segment_deadline and self._remaining_time() > 0.0:
-            cube = self._get_cube_map(color, max_age=0.65)
-            if cube is None:
-                self._stop()
-                if (time.monotonic() - last_seen) > 4.0:
-                    self.get_logger().warning(
-                        f'{color}: kamera algılaması kayboldu; itme durduruldu.'
-                    )
-                    return False
-                time.sleep(0.08)
+    # ------------------------------------------------------ open-loop helpers
+    def _back_off(self, distance, speed=0.10):
+        pose = self._pose_or_none()
+        if pose is None:
+            return
+        x0, y0, _ = pose
+        end = time.monotonic() + distance / speed + 4.0
+        while rclpy.ok() and time.monotonic() < end and self._remaining() > 0.0:
+            pose = self._pose_or_none()
+            if pose is not None and math.hypot(pose[0] - x0, pose[1] - y0) >= distance:
+                break
+            self._publish(-speed, 0.0)
+            time.sleep(0.05)
+        self._stop()
+
+    def _rotate_to(self, yaw_map, tol=0.04):
+        end = time.monotonic() + 10.0
+        while rclpy.ok() and time.monotonic() < end and self._remaining() > 0.0:
+            pose = self._pose_or_none()
+            if pose is None:
+                time.sleep(0.05)
                 continue
+            err = wrap(yaw_map - pose[2])
+            if abs(err) < tol:
+                break
+            w = max(0.12, min(0.6, 1.5 * abs(err)))
+            self._publish(0.0, math.copysign(w, err))
+            time.sleep(0.05)
+        self._stop()
 
-            last_seen = time.monotonic()
-            cx, cy = cube.point.x, cube.point.y
-            remaining = (target[0] - cx) * dx + (target[1] - cy) * dy
-            cross_track = -(cx - target[0]) * dy + (cy - target[1]) * dx
-
-            if goal_center is not None:
-                segment_complete = self._inside_goal_region(cube, goal_center)
-            else:
-                segment_complete = remaining <= 0.07 and abs(cross_track) <= 0.20
-
-            if segment_complete:
-                self._stop()
-                self.get_logger().info(
-                    f'{color}: itme ayağı durduruldu (kalan {remaining:.2f} m).'
-                )
-                return True
-
-            try:
-                _, _, robot_yaw = self._robot_pose()
-            except TransformException:
+    def _push(self, start_map, target_map, final):
+        """Drive along start->target; the cube rides on the pusher after contact."""
+        sx, sy = start_map
+        dx, dy = target_map[0] - sx, target_map[1] - sy
+        length = math.hypot(dx, dy)
+        ux, uy = dx / length, dy / length
+        yaw_line = math.atan2(uy, ux)
+        top_speed = float(self.get_parameter('push_speed').value)
+        stop_margin = self.GOAL_MARGIN_M if final else 0.03
+        end = time.monotonic() + 2.0 * length / top_speed + 25.0
+        last_progress_t = time.monotonic()
+        last_progress_s = None
+        while rclpy.ok() and time.monotonic() < end and self._remaining() > 0.0:
+            pose = self._pose_or_none()
+            if pose is None:
                 self._stop()
                 time.sleep(0.1)
                 continue
-
-            yaw_error = self._wrap(yaw_goal - robot_yaw)
-            cmd = Twist()
-            cmd.linear.x = 0.075
-            cmd.angular.z = max(-0.22, min(0.22, 1.1 * yaw_error))
-            self.cmd_pub.publish(cmd)
-            time.sleep(0.06)
-
+            x, y, yaw = pose
+            along = (x - sx) * ux + (y - sy) * uy             # robot axle along the line
+            cross = -(x - sx) * uy + (y - sy) * ux            # + = robot left of the line
+            cube_along = max(0.0, along + fg.PUSH_OFFSET)     # 0 until the plate touches
+            remaining = length - cube_along
+            if remaining <= stop_margin:
+                self._stop()
+                return True
+            # stall detection (wedged against something)
+            if last_progress_s is None or abs(along - last_progress_s) > 0.03:
+                last_progress_s = along
+                last_progress_t = time.monotonic()
+            elif time.monotonic() - last_progress_t > 6.0:
+                self.get_logger().warning('Push stalled; aborting leg.')
+                self._stop()
+                return False
+            desired = yaw_line - max(-0.35, min(0.35, math.atan2(cross, 0.5)))
+            w = max(-0.5, min(0.5, 1.8 * wrap(desired - yaw)))
+            v = min(top_speed, 0.05 + 0.8 * remaining)
+            if abs(wrap(desired - yaw)) > 0.5:
+                v = 0.0
+            self._publish(v, w)
+            time.sleep(0.05)
         self._stop()
-        if self._remaining_time() <= 0.0:
-            self.get_logger().warning('Sekiz dakikalık görev süresi itme sırasında doldu.')
-        else:
-            self.get_logger().warning(f'{color}: itme ayağı süre sınırında tamamlanamadı.')
+        self.get_logger().warning('Push leg ran out of time.')
         return False
 
-    def execute(self):
-        self.mission_deadline = time.monotonic() + self.TASK_TIME_LIMIT_SEC
-        self.get_logger().info(
-            'Otonom görev başlıyor: yeşil → kırmızı → mavi. '
-            'Toplam görev süresi 480 saniye.'
-        )
+    # ----------------------------------------------------------- cube mission
+    def _verify_delivery(self, color):
+        """Best effort: camera sees the whole cube inside the goal square."""
+        goal = fg.GOAL_CENTER[color]
+        hits, last = 0, None
+        end = time.monotonic() + min(3.0, self._remaining())
+        while rclpy.ok() and time.monotonic() < end:
+            obs = self._cube_map(color, max_age=0.5)
+            if obs is not None and (obs[2].sec, obs[2].nanosec) != last:
+                last = (obs[2].sec, obs[2].nanosec)
+                if fg.cube_in_goal(self._m2w_point(obs[0], obs[1]), color, 0.0):
+                    hits += 1
+                    if hits >= 3:
+                        return True
+            time.sleep(0.1)
+        return False
 
-        if not self._calibrate_world_to_map():
-            self._stop()
-            return
+    def _run_cube(self, color):
+        plan = fg.PLAN[color]
+        cube = fg.CUBE_START[color]            # current best estimate (world frame)
+        legs = plan['legs']
+        self.get_logger().info(f'=== {color.upper()} cube: {len(legs)} leg(s), '
+                               f'{self._remaining():.0f} s left ===')
+        first_leg_dir = fg.leg_geometry(cube, legs[0]['target'], legs[0]['stand_off'])['yaw']
 
-        delivered = []
-        for color, spec in self.CUBES.items():
-            if self._remaining_time() <= 0.0:
-                break
+        for sx, sy in plan['stages']:
+            if not self._navigate_world(sx, sy, first_leg_dir):
+                self.get_logger().warning(f'{color}: staging waypoint failed.')
+                return False
 
-            cube_est_world = spec['start']
-            route_world = spec['route']
-            for seg_index, target_world in enumerate(route_world):
-                if self._remaining_time() <= 0.0:
-                    break
+        for index, leg in enumerate(legs):
+            if self._remaining() <= 0.0:
+                return False
+            final = index == len(legs) - 1
+            target = leg['target']
+            g = fg.leg_geometry(cube, target, leg['stand_off'])
+            self.get_logger().info(
+                f'{color}: leg {index + 1}/{len(legs)} cube ({cube[0]:.2f},{cube[1]:.2f}) -> '
+                f'({target[0]:.2f},{target[1]:.2f}), approach ({g["approach"][0]:.2f},'
+                f'{g["approach"][1]:.2f}) yaw {math.degrees(g["yaw"]):.0f} deg')
+            if not self._navigate_world(g['approach'][0], g['approach'][1], g['yaw']):
+                self.get_logger().warning(f'{color}: could not reach the approach pose; skipping.')
+                return False
 
-                vx_world = target_world[0] - cube_est_world[0]
-                vy_world = target_world[1] - cube_est_world[1]
-                norm = math.hypot(vx_world, vy_world)
-                if norm < 1e-4:
-                    cube_est_world = target_world
-                    continue
-
-                dir_x_world = vx_world / norm
-                dir_y_world = vy_world / norm
-                dir_x_map, dir_y_map = self._world_to_map_vector(
-                    dir_x_world, dir_y_world
-                )
-                direction_map = (dir_x_map, dir_y_map)
-
-                # The eastbound pushes start at x=1.50, close to the x=0.90 divider.
-                # A 0.30 m stand-off keeps the robot chassis east of that divider.
-                approach_distance = (
-                    0.30
-                    if abs(cube_est_world[0] - 1.50) < 0.02
-                    and abs(target_world[0] - 2.35) < 0.02
-                    else 0.39
-                )
-                approach_x_world = cube_est_world[0] - dir_x_world * approach_distance
-                approach_y_world = cube_est_world[1] - dir_y_world * approach_distance
-                yaw_world = math.atan2(dir_y_world, dir_x_world)
-
-                # First reach a lateral staging pose, then approach from behind.
-                side_x_world, side_y_world = -dir_y_world, dir_x_world
-                stage_x_world = approach_x_world + side_x_world * 0.50
-                stage_y_world = approach_y_world + side_y_world * 0.50
-
-                # Explicit transit waypoints avoid routing through low cubes that
-                # are intentionally below the LiDAR scan plane.
-                if color == 'red' and seg_index == 0:
-                    # Reference scenario: enter the upper lane from its west side.
-                    if not self._navigate_world(-2.30, 0.55, yaw_world):
-                        self.get_logger().warning('Kırmızı: üst koridor geçiş noktası başarısız.')
-                        break
-                    stage_x_world, stage_y_world = -2.35, 1.40
-                elif color == 'blue' and seg_index == 0:
-                    # Reference scenario: enter the lower lane from its west side.
-                    if not self._navigate_world(-2.30, -0.55, yaw_world):
-                        self.get_logger().warning('Mavi: alt koridor geçiş noktası başarısız.')
-                        break
-                    stage_x_world, stage_y_world = -2.35, -1.40
-
+            # REFINE: use the camera if it agrees with the nominal position.
+            seen = self._observe_cube(color, cube)
+            if seen is not None:
                 self.get_logger().info(
-                    f'{color}: hazırlık ({stage_x_world:.2f}, {stage_y_world:.2f}), '
-                    f'yaklaşma ({approach_x_world:.2f}, {approach_y_world:.2f}) world'
-                )
-                if not self._navigate_world(stage_x_world, stage_y_world, yaw_world):
-                    self.get_logger().warning(
-                        f'{color}: Nav2 hazırlık pozuna ulaşamadı; küp atlanıyor.'
-                    )
-                    break
-                if not self._navigate_world(approach_x_world, approach_y_world, yaw_world):
-                    self.get_logger().warning(
-                        f'{color}: Nav2 yaklaşma başarısız; küp atlanıyor.'
-                    )
-                    break
-
-                observed = self._wait_detection(color, timeout=8.0)
-                if observed is None:
-                    self.get_logger().warning(
-                        f'{color}: kamera küpü bulamadı; güvenli biçimde atlanıyor.'
-                    )
-                    break
-
-                # Refine the Nav2 approach using the camera's cube position.
-                # Keep the same stand-off selected for this segment (including 0.30 m).
-                corrected_x = observed.point.x - dir_x_map * approach_distance
-                corrected_y = observed.point.y - dir_y_map * approach_distance
-                yaw_map = self._wrap(yaw_world + self.world_to_map_yaw)
-                try:
-                    robot_x, robot_y, robot_yaw = self._robot_pose()
-                    needs_correction = (
-                        math.hypot(robot_x - corrected_x, robot_y - corrected_y) > 0.16
-                        or abs(self._wrap(yaw_map - robot_yaw)) > 0.25
-                    )
-                    if needs_correction and not self._navigate(
-                        corrected_x, corrected_y, yaw_map
-                    ):
-                        self.get_logger().warning(
-                            f'{color}: kamera düzeltmeli yaklaşma başarısız.'
-                        )
-                        break
-                except TransformException as exc:
-                    self.get_logger().warning(
-                        f'{color}: robot pozu okunamadı; itme yapılmayacak: {exc}'
-                    )
-                    break
-
-                target_map = self._world_to_map_point(*target_world)
-                is_final_segment = seg_index == len(route_world) - 1
-                goal_center = target_map if is_final_segment else None
-                if not self._push_segment(
-                    color,
-                    target_map,
-                    direction_map,
-                    goal_center=goal_center,
-                ):
-                    break
-
-                cube_est_world = target_world
+                    f'{color}: camera sees cube at ({seen[0]:.2f},{seen[1]:.2f}) '
+                    f'(nominal {cube[0]:.2f},{cube[1]:.2f}).')
+                if math.hypot(seen[0] - cube[0], seen[1] - cube[1]) > 0.04:
+                    cube = seen
+                    g = fg.leg_geometry(cube, target, leg['stand_off'])
             else:
-                # Route completion alone is not delivery. Confirm the actual cube
-                # centre repeatedly inside the target's full-cube containment bounds.
-                if self._remaining_time() > 0.0:
-                    goal_center = self._world_to_map_point(*route_world[-1])
-                    if self._verify_delivery(color, goal_center):
-                        delivered.append(color)
-                        self.get_logger().info(f'{color.upper()} teslimatı doğrulandı.')
-                        continue
+                self.get_logger().info(f'{color}: no camera fix, using nominal cube position.')
 
-            self.get_logger().warning(
-                f'{color.upper()} görevi doğrulanamadı veya tamamlanamadı.'
-            )
+            pose = self._pose_or_none()
+            if pose is None:
+                return False
+            # If the robot is not on the (refined) push line, re-approach once.
+            start_map = self._w2m_point(*cube)
+            target_map = self._w2m_point(*target)
+            ux, uy = ((target_map[0] - start_map[0]), (target_map[1] - start_map[1]))
+            n = math.hypot(ux, uy)
+            ux, uy = ux / n, uy / n
+            cross = -(pose[0] - start_map[0]) * uy + (pose[1] - start_map[1]) * ux
+            if abs(cross) > 0.08:
+                self.get_logger().info(f'{color}: off the push line by {cross:.2f} m, re-approaching.')
+                if not self._navigate_world(g['approach'][0], g['approach'][1], g['yaw']):
+                    return False
+            self._rotate_to(wrap(g['yaw'] + self.w2m_yaw))
 
-        self._stop()
-        remaining = self._remaining_time()
+            if not self._push(start_map, target_map, final):
+                self.get_logger().warning(f'{color}: push leg failed.')
+                self._back_off(self.BACKOFF_M)
+                return False
+            cube = target
+            self._back_off(self.BACKOFF_M)
+
+        ok = self._verify_delivery(color)
         self.get_logger().info(
-            f'Görev sonu: {len(delivered)}/3 küp tamamlandı: '
-            f'{", ".join(delivered) if delivered else "yok"}. '
-            f'Kalan süre: {remaining:.1f} s.'
-        )
+            f'{color.upper()} delivered' + (' (camera confirmed).' if ok else
+                                            ' (by pose estimate; camera could not confirm).'))
+        return True
+
+    def execute(self):
+        if not self._calibrate():
+            return
+        self.deadline = self._now() + self.TASK_TIME_LIMIT_SEC
+        self.get_logger().info('Autonomous mission started: green -> red -> blue (480 s).')
+        delivered = []
+        for color in fg.ORDER:
+            if self._remaining() <= 0.0:
+                break
+            try:
+                if self._run_cube(color):
+                    delivered.append(color)
+                else:
+                    self.get_logger().warning(f'{color.upper()}: not completed.')
+            except Exception as exc:  # noqa: BLE001  keep the mission alive
+                self.get_logger().error(f'{color}: unexpected error: {exc!r}')
+                self._stop()
+        self._stop()
+        self.get_logger().info(
+            f'Mission end: {len(delivered)}/3 cubes ({", ".join(delivered) or "none"}); '
+            f'time left {self._remaining():.0f} s.')
 
 
 def main(args=None):
@@ -523,7 +446,10 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node._stop()
+        try:
+            node._stop()
+        except Exception:  # noqa: BLE001
+            pass
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

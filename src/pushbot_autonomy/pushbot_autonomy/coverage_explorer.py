@@ -7,6 +7,7 @@ from collections import deque
 
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import LaserScan
@@ -18,13 +19,18 @@ from tf2_ros import Buffer, TransformListener, TransformException
 class CoverageExplorer(Node):
 
     def __init__(self):
-        super().__init__('coverage_explorer')
+        super().__init__('coverage_explorer',
+                         parameter_overrides=[Parameter('use_sim_time', value=True)])
 
-        self.declare_parameter('linear_speed', 0.12)
+        self.declare_parameter('linear_speed', 0.18)
         self.declare_parameter('angular_speed', 0.45)
         self.declare_parameter('obstacle_distance', 0.42)
         self.declare_parameter('goal_tolerance', 0.22)
         self.declare_parameter('minimum_frontier_size', 4)
+        self.declare_parameter('wall_clearance_m', 0.30)
+        self.blocked_cells = set()
+        self.done = False
+        self.idle_plans = 0
 
         self.map_data = None
         self.scan = None
@@ -70,6 +76,23 @@ class CoverageExplorer(Node):
         self.map_data = msg
         self.path = []
         self.goal = None
+        self._inflate_walls()
+
+    def _inflate_walls(self):
+        """Mark cells closer than wall_clearance_m to an occupied cell."""
+        info = self.map_data.info
+        radius = int(math.ceil(
+            float(self.get_parameter('wall_clearance_m').value) / info.resolution))
+        occupied = [(i % info.width, i // info.width)
+                    for i, v in enumerate(self.map_data.data) if v >= 65]
+        blocked = set()
+        offsets = [(dx, dy) for dx in range(-radius, radius + 1)
+                   for dy in range(-radius, radius + 1)
+                   if dx * dx + dy * dy <= radius * radius]
+        for col, row in occupied:
+            for dx, dy in offsets:
+                blocked.add((col + dx, row + dy))
+        self.blocked_cells = blocked
 
     def scan_callback(self, msg):
         self.scan = msg
@@ -304,7 +327,7 @@ class CoverageExplorer(Node):
                     current[1] + dy
                 )
 
-                if not self.is_free(*nxt):
+                if not self.is_free(*nxt) or (nxt in self.blocked_cells and nxt != goal):
                     continue
 
                 if dx != 0 and dy != 0:
@@ -451,7 +474,13 @@ class CoverageExplorer(Node):
 
             if result is None:
                 self.publish()
+                if self.idle_plans == 0:
+                    self.idle_plans = now
+                if now - self.idle_plans >= 6.0:
+                    self.get_logger().info('Kesif tamamlandi (erisilebilir frontier kalmadi).')
+                    self.done = True
                 return
+            self.idle_plans = 0
 
         if not self.path:
             self.publish()
@@ -556,7 +585,8 @@ def main(args=None):
     node = CoverageExplorer()
 
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not node.done:
+            rclpy.spin_once(node, timeout_sec=0.1)
 
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass

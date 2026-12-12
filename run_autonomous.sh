@@ -19,7 +19,7 @@ set +u
 source install/setup.bash
 set -u
 
-MAP="${1:-src/pushbot_bringup/maps/reference_map.yaml}"
+MAP="${1:-src/pushbot_bringup/maps/competition_map.yaml}"
 if [[ ! -f "$MAP" ]]; then
   echo "ERROR: Map not found: $MAP" >&2
   exit 2

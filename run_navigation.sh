@@ -10,8 +10,8 @@ set +u
 source install/setup.bash
 set -u
 
-# Official path: load the map saved by SLAM Toolbox, not the demo/reference map.
-MAP="${1:-src/pushbot_bringup/maps/reference_map.yaml}"
+# Default: the SLAM-frame map (origin = robot start pose). reference_map.yaml uses world coordinates.
+MAP="${1:-src/pushbot_bringup/maps/competition_map.yaml}"
 if [[ ! -f "$MAP" ]]; then
   echo "HATA: Harita bulunamadı: $MAP" >&2
   echo "Önce ./run_mapping.sh ve ./save_map.sh çalıştırın." >&2

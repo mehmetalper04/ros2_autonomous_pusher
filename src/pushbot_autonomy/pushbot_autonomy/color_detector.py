@@ -47,6 +47,8 @@ class ColorDetector(Node):
         self.declare_parameter('min_contour_area_px', 240.0)
         self.declare_parameter('stable_frames', 3)
         self.declare_parameter('stable_center_px', 24.0)
+        # base_link is the wheel-axle midpoint; the floor is this far below it.
+        self.declare_parameter('base_link_height_m', 0.05)
         self.bridge = CvBridge()
         self.camera_info = None
         self.info_time = None
@@ -125,36 +127,50 @@ class ColorDetector(Node):
         return translation + scale * direction
 
     def _geometry(self, candidate, info, rotation, translation):
+        """Model-based check of a colour blob against an 18 cm cube.
+
+        The blob's lowest visible edge (front-bottom edge of the cube) is
+        projected onto the floor, a cube is placed behind it, and the image of
+        that cube must match the observed silhouette (top edge and width).
+        Returns the cube centre (x, y) in base_link, or None.
+        """
         _, contour, (x, y, w, h), area, fill, solidity, contact, clipped = candidate
-        # A colored rectangle alone is insufficient: verify that its lower
-        # edge projects to the ground and its upper edge is consistent with 18 cm.
+        if clipped or fill < .48 or solidity < .78:
+            return None
         front = self._ground_point(contact[0], contact[1], info, rotation, translation)
-        top_ground = self._ground_point(contact[0], y + 1.0, info, rotation, translation)
-        if front is None or top_ground is None:
+        if front is None:
             return None
         size = float(self.get_parameter('cube_size_m').value)
         radial = front[:2] - translation[:2]
         norm = np.linalg.norm(radial)
-        if norm < 1e-5:
+        if norm < 1e-5 or norm > 6.0:
             return None
-        center = front[:2] + (size/2.0) * radial/norm
-        # Check observed top edge against projection of a vertical 18 cm cube.
-        optical = rotation.T @ (front + np.array([0.0, 0.0, size]) - translation)
-        if optical[2] <= 0:
+        radial /= norm
+        centre = front[:2] + (size / 2.0) * radial
+        side = np.array([-radial[1], radial[0]])
+        k = np.asarray(info.k, dtype=float).reshape(3, 3)
+        d = np.asarray(info.d, dtype=float)
+        corners = []
+        for a in (-1.0, 1.0):
+            for b in (-1.0, 1.0):
+                xy = centre + a * (size / 2.0) * radial + b * (size / 2.0) * side
+                for z in (0.0, size):
+                    corners.append([xy[0], xy[1], z])
+        optical = (rotation.T @ (np.array(corners) - translation).T).T
+        if np.any(optical[:, 2] <= 0.02):
             return None
-        projected, _ = cv2.projectPoints(optical.reshape(1,1,3), np.zeros(3),
-                                         np.zeros(3), np.asarray(info.k).reshape(3,3),
-                                         np.asarray(info.d))
-        predicted_top_y = float(projected[0,0,1])
-        residual = abs(predicted_top_y - y)
-        if residual > max(14.0, 0.20*h):
+        pix, _ = cv2.projectPoints(optical.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), k, d)
+        pix = pix.reshape(-1, 2)
+        top_pred = float(pix[:, 1].min())
+        width_pred = float(pix[:, 0].max() - pix[:, 0].min())
+        if abs(top_pred - y) > max(16.0, 0.22 * h):
             return None
-        if clipped or fill < .48 or solidity < .78:
+        # A yawed cube is wider than a face-on one: accept 0.6x .. 1.7x.
+        if not (0.6 * width_pred <= w <= 1.7 * width_pred):
             return None
-        uncertainty = np.linalg.norm(front[:2]-top_ground[:2])
-        if not np.isfinite(center).all() or uncertainty > 0.30:
+        if not np.isfinite(centre).all():
             return None
-        return float(center[0]), float(center[1])
+        return float(centre[0]), float(centre[1])
 
     def _image(self, msg):
         try:
@@ -190,7 +206,12 @@ class ColorDetector(Node):
                 ])
                 rotation = rotation @ optical_to_link
             t = tf.transform.translation
-            translation = np.array([t.x, t.y, t.z], dtype=float)
+            # Express the camera position relative to the FLOOR (z = 0 plane) so
+            # that ray/ground intersection and the 18 cm cube check use the true
+            # camera height instead of the height above base_link.
+            translation = np.array(
+                [t.x, t.y, t.z + float(self.get_parameter('base_link_height_m').value)],
+                dtype=float)
         except Exception as exc:
             cv2.putText(debug, 'WAITING FOR CAMERA TF', (12, 28),
                         cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 0, 255), 2)

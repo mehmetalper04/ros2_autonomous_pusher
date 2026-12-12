@@ -9,44 +9,54 @@
   <material name="pusher_orange"><color rgba="0.95 0.42 0.08 1"/></material>
   <material name="pusher_silver"><color rgba="0.62 0.67 0.70 1"/></material>
 
-  <!-- base_link origin is the chassis centre; spawn z=0.15 m above the floor. -->
+  <!--
+    Frame layout (all values in metres, x forward, z up):
+      * base_link sits on the drive-wheel axle midpoint, 0.05 m above the floor.
+        DiffDrive integrates odometry for exactly this point, so odom->base_link
+        is consistent with the physical rotation centre.
+      * The 0.40 x 0.30 x 0.20 chassis is shifted 0.08 m behind the axle. This
+        puts the centre of mass between the drive wheels and the rear caster, so
+        the robot cannot nose-dive while the front pusher loads it.
+      * Chassis spans z = 0.03 .. 0.23 above the floor; the LiDAR plane is at
+        z = 0.25 m (competition requirement) and therefore clears the chassis.
+  -->
   <link name="base_link">
-    <inertial><origin xyz="0 0 0"/><mass value="7.0"/><inertia ixx="0.065" ixy="0" ixz="0" iyy="0.105" iyz="0" izz="0.13"/></inertial>
-    <visual><origin xyz="0 0 0"/><geometry><box size="0.40 0.30 0.20"/></geometry><material name="chassis_grey"/></visual>
-    <collision><origin xyz="0 0 0"/><geometry><box size="0.40 0.30 0.20"/></geometry></collision>
+    <inertial><origin xyz="-0.08 0 0.08"/><mass value="7.0"/><inertia ixx="0.0525" ixy="0" ixz="0" iyy="0.0975" iyz="0" izz="0.1167"/></inertial>
+    <visual><origin xyz="-0.08 0 0.08"/><geometry><box size="0.40 0.30 0.20"/></geometry><material name="chassis_grey"/></visual>
+    <collision><origin xyz="-0.08 0 0.08"/><geometry><box size="0.40 0.30 0.20"/></geometry></collision>
   </link>
 
   <link name="left_wheel_link">
-    <inertial><origin xyz="0 0 0"/><mass value="0.35"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial>
+    <inertial><origin xyz="0 0 0"/><mass value="0.35"/><inertia ixx="0.00044" ixy="0" ixz="0" iyy="0.00044" iyz="0" izz="0.00044"/></inertial>
     <visual><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry><material name="wheel_black"/></visual>
     <collision><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry></collision>
   </link>
   <joint name="left_wheel_joint" type="continuous">
-    <parent link="base_link"/><child link="left_wheel_link"/><origin xyz="0 ${track_width/2} -0.10"/><axis xyz="0 1 0"/><limit effort="20" velocity="20"/><dynamics damping="0.02" friction="0.0"/>
+    <parent link="base_link"/><child link="left_wheel_link"/><origin xyz="0 ${track_width/2} 0"/><axis xyz="0 1 0"/><limit effort="20" velocity="20"/><dynamics damping="0.02" friction="0.0"/>
   </joint>
 
   <link name="right_wheel_link">
-    <inertial><origin xyz="0 0 0"/><mass value="0.35"/><inertia ixx="0.0005" ixy="0" ixz="0" iyy="0.0005" iyz="0" izz="0.0005"/></inertial>
+    <inertial><origin xyz="0 0 0"/><mass value="0.35"/><inertia ixx="0.00044" ixy="0" ixz="0" iyy="0.00044" iyz="0" izz="0.00044"/></inertial>
     <visual><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry><material name="wheel_black"/></visual>
     <collision><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry></collision>
   </link>
   <joint name="right_wheel_joint" type="continuous">
-    <parent link="base_link"/><child link="right_wheel_link"/><origin xyz="0 -${track_width/2} -0.10"/><axis xyz="0 1 0"/><limit effort="20" velocity="20"/><dynamics damping="0.02" friction="0.0"/>
+    <parent link="base_link"/><child link="right_wheel_link"/><origin xyz="0 -${track_width/2} 0"/><axis xyz="0 1 0"/><limit effort="20" velocity="20"/><dynamics damping="0.02" friction="0.0"/>
   </joint>
 
-  <!-- Passive rear support caster. Keep rolling resistance low so the fixed
-       spherical caster does not scrub the floor during differential turns. -->
+  <!-- Single passive rear caster (frictionless sphere), ground contact at z = 0. -->
   <link name="caster_link">
     <inertial><origin xyz="0 0 0"/><mass value="0.08"/><inertia ixx="0.00002" ixy="0" ixz="0" iyy="0.00002" iyz="0" izz="0.00002"/></inertial>
     <visual><geometry><sphere radius="0.025"/></geometry><material name="wheel_black"/></visual>
     <collision><geometry><sphere radius="0.025"/></geometry></collision>
   </link>
-  <joint name="caster_fixed_joint" type="fixed"><parent link="base_link"/><child link="caster_link"/><origin xyz="-0.14 0 -0.125"/></joint>
-  <gazebo reference="caster_link"><mu1>0.05</mu1><mu2>0.05</mu2></gazebo>
+  <joint name="caster_fixed_joint" type="fixed"><parent link="base_link"/><child link="caster_link"/><origin xyz="-0.22 0 -0.025"/></joint>
+  <gazebo reference="caster_link"><mu1>0.01</mu1><mu2>0.01</mu2></gazebo>
 
-  <!-- Reference-project pusher assembly: a compact transverse push plate
-       with two short side wings. The plate is the intended cube-contact face;
-       the wings only guide/retain the cube laterally. -->
+  <!-- Fixed passive pusher: a transverse plate (front face at x = 0.145) with two
+       short guide wings (tips at x = 0.215). A 0.18 m cube fits between the wings
+       (inner gap 0.22 m) and its centre sits 0.235 m ahead of base_link in contact.
+       Plate/wings span z = 0.035 .. 0.105 above the floor: below the LiDAR plane. -->
   <link name="pusher_link">
     <inertial>
       <origin xyz="0 0 0"/>
@@ -58,7 +68,7 @@
   </link>
   <joint name="pusher_fixed_joint" type="fixed">
     <parent link="base_link"/><child link="pusher_link"/>
-    <origin xyz="0.225 0 -0.065"/>
+    <origin xyz="0.1325 0 0.02"/>
   </joint>
 
   <link name="pusher_wing_left">
@@ -87,11 +97,17 @@
     <origin xyz="0.0475 -0.12 0"/>
   </joint>
 
+  <!-- 2D LiDAR: scan plane 0.05 + 0.20 = 0.25 m above the floor. -->
   <link name="lidar_link"/>
-  <joint name="lidar_fixed_joint" type="fixed"><parent link="base_link"/><child link="lidar_link"/><origin xyz="0 0 0.10"/></joint>
+  <joint name="lidar_fixed_joint" type="fixed"><parent link="base_link"/><child link="lidar_link"/><origin xyz="0 0 0.20"/></joint>
 
-  <link name="camera_link"/>
-  <joint name="camera_fixed_joint" type="fixed"><parent link="base_link"/><child link="camera_link"/><origin xyz="0.02 0 0.18" rpy="0 0.35 0"/></joint>
+  <!-- Forward-looking RGB camera, 0.33 m above the floor, pitched 0.45 rad down.
+       Mounted above the chassis (behind the axle) so that a cube resting against
+       the pusher stays fully inside the image. -->
+  <link name="camera_link">
+    <visual><geometry><box size="0.03 0.06 0.03"/></geometry><material name="wheel_black"/></visual>
+  </link>
+  <joint name="camera_fixed_joint" type="fixed"><parent link="base_link"/><child link="camera_link"/><origin xyz="-0.06 0 0.28" rpy="0 0.45 0"/></joint>
 
   <!-- Gazebo Harmonic systems. Absolute topic names are bridged to ROS 2. -->
   <gazebo>
@@ -116,11 +132,11 @@
     </plugin>
   </gazebo>
 
-  <gazebo reference="left_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2><material>Gazebo/Black</material></gazebo>
-  <gazebo reference="right_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2><material>Gazebo/Black</material></gazebo>
-  <gazebo reference="pusher_link"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
-  <gazebo reference="pusher_wing_left"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
-  <gazebo reference="pusher_wing_right"><mu1>0.9</mu1><mu2>0.9</mu2><material>Gazebo/Grey</material></gazebo>
+  <gazebo reference="left_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2></gazebo>
+  <gazebo reference="right_wheel_link"><mu1>1.0</mu1><mu2>1.0</mu2></gazebo>
+  <gazebo reference="pusher_link"><mu1>0.5</mu1><mu2>0.5</mu2></gazebo>
+  <gazebo reference="pusher_wing_left"><mu1>0.2</mu1><mu2>0.2</mu2></gazebo>
+  <gazebo reference="pusher_wing_right"><mu1>0.2</mu1><mu2>0.2</mu2></gazebo>
 
   <gazebo reference="lidar_link">
     <sensor name="planar_lidar" type="gpu_lidar">
